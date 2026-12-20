@@ -1468,18 +1468,25 @@ def _meta(ctx: RequestContext, **extra: Any) -> dict[str, Any]:
 
 # --- follow-up suggestions (split from the answer call, no extra LLM call) ----
 
-_SUGGESTIONS_MARKER = re.compile(r"^\s*(?:<{2,3}\s*)?SUGGESTIONS\s*(?:>{2,3})?\s*:?\s*$", re.IGNORECASE | re.MULTILINE)
+# Tolerant delimiter: "<<<SUGGESTIONS>>>", "<<<SUGGESTIONS>", "<SUGGESTIONS", "< suggestions >>", a closing
+# "<</SUGGESTIONS>>" (1-3 angle brackets, any case, optional spaces/slash/colon), anywhere in the text;
+# or a bare "SUGGESTIONS:" / "**Suggestions**" / "SUGGESTIONS>>>" alone on its own line.
+_SUGGESTIONS_MARKER = re.compile(
+    r"<{1,3}[ \t]*/?[ \t]*SUGGESTIONS[ \t]*>{0,3}[ \t]*:?"
+    r"|^[ \t]*[#*_]*[ \t]*SUGGESTIONS[ \t]*>{0,3}[ \t]*[*_]*[ \t]*:?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
+)
 MAX_SUGGESTIONS = 3
 
 
 def _split_suggestions(draft: str, query: str) -> tuple[str, list[str]]:
     """Separate the answer from the SUGGESTIONS block; return (answer, clean suggestions)."""
-    parts = _SUGGESTIONS_MARKER.split(draft, maxsplit=1)
-    if len(parts) < 2:
+    match = _SUGGESTIONS_MARKER.search(draft)
+    if match is None:
         return draft, []
-    answer, block = parts[0].rstrip(), parts[1]
-    if not answer.strip():
-        return draft, []
+    # The delimiter and everything after it never stay in the answer.
+    answer, block = draft[: match.start()].rstrip(), draft[match.end():]
+    block = _SUGGESTIONS_MARKER.sub("\n", block)  # drop closing tags or repeated markers
     query_key = _cache_norm(query)
     out: list[str] = []
     for line in block.splitlines():

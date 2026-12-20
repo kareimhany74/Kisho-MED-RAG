@@ -1032,3 +1032,45 @@ def test_cached_response_keeps_suggestions(backend, client):
     backend.answer = "- x [1]\n<<<SUGGESTIONS>>>\n- إيه الخطوة الجاية؟\n- إمتى أحول للـ ICU؟"
     ask(client)
     assert ask(client)["suggestions"] == ["إيه الخطوة الجاية؟", "إمتى أحول للـ ICU؟"]
+
+
+# ---------------------------------------------------------------------------
+# Tolerant SUGGESTIONS delimiter (production leak: "<<<SUGGESTIONS>")
+# ---------------------------------------------------------------------------
+
+_PROD_ITEMS = "- إيه بدائل الـ aspirin لو مش متوفر؟\n- نعمل إيه لو العيان عنده Atrial fibrillation؟"
+_PROD_SUGGESTIONS = ["إيه بدائل الـ aspirin لو مش متوفر؟", "نعمل إيه لو العيان عنده Atrial fibrillation؟"]
+
+
+def test_missing_closing_brackets_does_not_leak_into_answer(backend, client):
+    backend.answer = f"- ابدأ aspirin [1]\n<<<SUGGESTIONS>\n{_PROD_ITEMS}"
+    data = ask(client)
+    assert data["answer"] == "- ابدأ aspirin [1]"
+    assert "SUGGESTIONS" not in data["answer"].upper() and "<" not in data["answer"]
+    assert data["suggestions"] == _PROD_SUGGESTIONS
+
+
+@pytest.mark.parametrize(
+    "marker",
+    ["<<<SUGGESTIONS>", "<<<SUGGESTIONS>>>", "<SUGGESTIONS>", "<< suggestions >>", "<<<SUGGESTIONS",
+     "<<<Suggestions>>>:", "SUGGESTIONS:", "**Suggestions**", "SUGGESTIONS>>>"],
+)
+def test_suggestion_delimiter_variants(marker):
+    answer, suggestions = api._split_suggestions(f"- ابدأ aspirin [1]\n{marker}\n{_PROD_ITEMS}", "سؤال")
+    assert answer == "- ابدأ aspirin [1]" and suggestions == _PROD_SUGGESTIONS
+
+
+def test_inline_delimiter_and_closing_tag_are_stripped():
+    inline = api._split_suggestions(f"- ابدأ aspirin [1] <<<SUGGESTIONS> {_PROD_ITEMS}", "سؤال")
+    closing = api._split_suggestions(f"- ابدأ aspirin [1]\n<<<SUGGESTIONS>>>\n{_PROD_ITEMS}\n<<</SUGGESTIONS>>>", "سؤال")
+    assert inline == closing == ("- ابدأ aspirin [1]", _PROD_SUGGESTIONS)
+
+
+def test_delimiter_with_nothing_before_it_never_leaks():
+    answer, suggestions = api._split_suggestions(f"<<<SUGGESTIONS>\n{_PROD_ITEMS}", "سؤال")
+    assert answer == "" and suggestions == _PROD_SUGGESTIONS
+
+
+def test_ordinary_word_suggestions_is_not_a_delimiter():
+    text = "- the suggestions in this guideline are [1]"
+    assert api._split_suggestions(text, "سؤال") == (text, [])
