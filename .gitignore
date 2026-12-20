@@ -1,0 +1,13 @@
+# Secrets
+.env
+
+# Python / uv
+.venv/
+__pycache__/
+*.pyc
+
+# Source documents (copyrighted textbooks / guidelines stay local)
+*.pdf
+
+# OS
+.DS_Store
