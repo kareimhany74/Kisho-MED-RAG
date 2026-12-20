@@ -57,6 +57,10 @@ class FakeBackend:
         }
         self.grades: dict[int, int] | str | None = None  # None -> every candidate gets 3
         self.answer = "- Give IV fluids [1] و insulin [2][3]."
+        self.in_context = (
+            "الصفحات اللي البحث جابها ما غطتش كل الأسباب. تحب أدوّرلك على occipital neuralgia "
+            "ولا على صداع مع تيبّس في الرقبة؟"
+        )
         self.rpc_calls: list[dict] = []
         self.embedded: list[list[str]] = []
         self.prompts: list[tuple[str, str]] = []
@@ -76,9 +80,14 @@ class FakeBackend:
         return self.analysis if isinstance(self.analysis, str) else json.dumps(self.analysis)
 
     def llm_text(self, prompt, *, temperature=0.3):
-        kind = "intake" if "<questions>" in prompt else "small_talk" if "User:" in prompt else "answer"
+        if "<questions>" in prompt:
+            kind = "intake"
+        elif "asks about your previous answer" in prompt:
+            kind = "in_context"
+        else:
+            kind = "answer"
         self.prompts.append((kind, prompt))
-        return {"intake": "محتاج تفاصيل:\n1. السن؟", "small_talk": "أهلاً! اسألني."}.get(kind, self.answer)
+        return {"intake": "محتاج تفاصيل:\n1. السن؟", "in_context": self.in_context}.get(kind, self.answer)
 
     def embed(self, texts):
         self.embedded.append(list(texts))
@@ -107,6 +116,7 @@ def backend(monkeypatch):
     monkeypatch.delenv("MED_COPILOT_SPECIALTIES", raising=False)
     api._RATE_HITS.clear()
     api._EMBED_CACHE.clear()
+    api.ANSWER_CACHE.clear()
     return fake
 
 
@@ -723,3 +733,302 @@ def test_name_is_not_a_medical_keyword(backend, client):
     data = ask(client, query="كيشو؟")
     assert data["route"] == {"mode": "conversation", "intent": "greeting"} and backend.kinds() == []
     assert "كيشو" not in data["answer"]
+
+
+# ---------------------------------------------------------------------------
+# Follow-ups about the previous answer stay in context (regression)
+# ---------------------------------------------------------------------------
+
+_COVERAGE_LINE = "النصوص مش مغطية كل أسباب الصداع الخلفي بالتفصيل"
+
+
+def _turn1(backend, client):
+    backend.analysis = {"intent": "medical", "is_follow_up": False, "needs_context": False,
+                        "search_query": "occipital headache causes", "keywords": ["occipital headache"],
+                        "patient_state": {}}
+    backend.answer = f"- الصداع الخلفي ممكن يكون من tension-type headache [1]\n{_COVERAGE_LINE}."
+    first = ask(client, query="عندي صداع من الخلف")
+    assert first["route"]["mode"] == "rag_only" and first["citations"]
+    return [{"role": "user", "content": "عندي صداع من الخلف"}, {"role": "assistant", "content": first["answer"]}]
+
+
+@pytest.mark.parametrize("llm_label", ["meta", "about_previous_answer", "other_chat"])
+def test_why_not_covered_continues_in_context_not_self_intro(backend, client, llm_label):
+    history = _turn1(backend, client)
+    rpc_before = len(backend.rpc_calls)
+    # Simulate the original bug: the analysis LLM labels the complaint as "meta".
+    backend.analysis = {"intent": llm_label, "is_follow_up": True, "needs_context": False,
+                        "search_query": "", "keywords": []}
+    data = ask(client, query="ليه مش مغطي كله؟", history=history)
+    assert data["route"] == {"mode": "conversation", "intent": "about_previous_answer"}
+    assert not data["answer"].startswith("أنا كيشو") and "كيشو" not in data["answer"]
+    assert data["answer"] == backend.in_context
+    prompt = backend.prompt("in_context")
+    assert "Intern: ليه مش مغطي كله؟" not in prompt  # current message is separate from history
+    assert "Intern: عندي صداع من الخلف" in prompt and _COVERAGE_LINE in prompt
+    assert "Do not introduce yourself" in prompt
+    assert len(backend.rpc_calls) == rpc_before  # no new search for a remark about the answer
+
+
+def test_in_context_reply_never_reintroduces_the_assistant(backend, client):
+    history = _turn1(backend, client)
+    backend.analysis = {"intent": "meta", "is_follow_up": True, "needs_context": False, "search_query": "", "keywords": []}
+    backend.in_context = "أنا كيشو، مساعد الباطنة الذكي. بجاوب من Davidson's."
+    data = ask(client, query="ليه مش مغطي كله؟", history=history)
+    assert data["answer"] == api.MSG_ABOUT_ANSWER_FALLBACK and "كيشو" not in data["answer"]
+
+
+def test_in_context_reply_failure_uses_fallback(backend, client, monkeypatch):
+    history = _turn1(backend, client)
+    backend.analysis = {"intent": "about_previous_answer", "is_follow_up": True, "needs_context": False,
+                        "search_query": "", "keywords": []}
+    original = backend.llm_text
+
+    def flaky(prompt, *, temperature=0.3):
+        if "asks about your previous answer" in prompt:
+            raise RuntimeError("gemini down")
+        return original(prompt, temperature=temperature)
+
+    monkeypatch.setattr(api, "_llm_text", flaky)
+    assert ask(client, query="ليه مش مغطي كله؟", history=history)["answer"] == api.MSG_ABOUT_ANSWER_FALLBACK
+
+
+@pytest.mark.parametrize("message", ["ليه مش مغطي كله؟", "كمل", "وضح أكتر", "اشرح اكتر"])
+def test_follow_up_remarks_without_history_ask_for_context(backend, client, message):
+    data = ask(client, query=message)
+    assert data["route"] == {"mode": "clarify", "intent": "needs_context"} and backend.kinds() == []
+
+
+def test_llm_about_previous_answer_without_history_asks_for_context(backend, client):
+    backend.analysis = {"intent": "about_previous_answer", "is_follow_up": True, "needs_context": False,
+                        "search_query": "", "keywords": []}
+    data = ask(client, query="الإجابة اللي فاتت كانت ناقصة ليه؟")
+    assert data["route"]["intent"] == "needs_context"
+
+
+@pytest.mark.parametrize("message", ["وضح أكتر", "كمل", "طب والعلاج؟"])
+def test_medical_follow_ups_with_history_search_again(backend, client, message):
+    history = _turn1(backend, client)
+    backend.analysis = {"intent": "medical", "is_follow_up": True, "needs_context": False,
+                        "search_query": "occipital headache management", "keywords": ["occipital headache"],
+                        "patient_state": {}}
+    rpc_before = len(backend.rpc_calls)
+    data = ask(client, query=message, history=history)
+    assert data["route"]["mode"] == "rag_only" and len(backend.rpc_calls) > rpc_before
+    assert "Intern: عندي صداع من الخلف" in backend.prompts[-1][1]  # answer prompt sees the conversation
+
+
+def test_genuine_who_are_you_mid_conversation_is_short_without_intro(backend, client):
+    history = _turn1(backend, client)
+    data = ask(client, query="إنت مين؟", history=history)
+    assert data["route"]["intent"] == "meta" and data["answer"] == api._META_SHORT_AR
+    assert "أنا كيشو" not in data["answer"]
+
+
+def test_full_intro_only_at_the_start(backend, client):
+    assert ask(client, query="إنت مين؟")["answer"].startswith("أنا كيشو")
+
+
+def test_analyze_prompt_keeps_meta_strict():
+    prompt = api._ANALYZE_PROMPT
+    assert '"about_previous_answer"' in prompt and "ليه مش مغطي كله؟" in prompt
+    assert "A question about a specific answer is never \"meta\"" in prompt
+    assert "about_previous_answer" in api._ANALYZE_SCHEMA["properties"]["intent"]["enum"]
+
+
+# ---------------------------------------------------------------------------
+# Arabic-first answers: English only for essential medical proper terms
+# ---------------------------------------------------------------------------
+
+
+def test_answer_prompt_language_rules(backend, client):
+    ask(client)
+    prompt = backend.prompt("answer")
+    assert "ALL in Arabic" in prompt and "Keep in English ONLY essential medical proper terms" in prompt
+    assert "Never mix English adjectives or time words" in prompt
+    assert "ألم شديد ومفاجئ بيقعد من ثواني لدقايق" in prompt
+    assert "sudden severe headache" not in prompt  # the old example taught English adjectives
+
+
+def test_meta_reply_uses_arabic_for_ordinary_words():
+    intro = api._REPLIES_AR["meta"][0]
+    for word in ("diagnosis", "workup", "management", "internal medicine"):
+        assert word not in intro
+
+
+# ---------------------------------------------------------------------------
+# Answer cache: zero-token repeats for standalone questions
+# ---------------------------------------------------------------------------
+
+
+def _calls(backend):
+    return len(backend.prompts), len(backend.rpc_calls), len(backend.embedded)
+
+
+def test_repeat_question_is_served_from_cache_with_zero_calls(backend, client):
+    backend.answer = "- fluids [1]\n<<<SUGGESTIONS>>>\n- إيه جرعة الـ insulin؟\n- إمتى أبدأ potassium؟"
+    first = ask(client)
+    assert first["meta"]["cached"] is False
+    before = _calls(backend)
+    second = ask(client)
+    assert _calls(backend) == before  # no Gemini, no embedding, no Supabase
+    assert second["meta"]["cached"] is True and second["meta"]["stages_ms"] == {}
+    assert second["meta"]["request_id"] != first["meta"]["request_id"]
+    for key in ("answer", "citations", "suggestions", "route", "grounded"):
+        assert second[key] == first[key]
+
+
+def test_cache_key_normalises_harmless_differences(backend, client):
+    ask(client, query="إزاي أعالج DKA؟")
+    before = _calls(backend)
+    data = ask(client, query="  ازاي اعالج dka ")
+    assert data["meta"]["cached"] is True and _calls(backend) == before
+    assert data["query"] == "ازاي اعالج dka"  # echoes the new wording
+
+
+def test_cache_keeps_comparison_signs_distinct(backend, client):
+    ask(client, query="K > 5.5 أعمل إيه؟")
+    assert ask(client, query="K < 5.5 أعمل إيه؟")["meta"]["cached"] is False
+
+
+def test_cache_is_not_used_with_history(backend, client):
+    ask(client)
+    history = [{"role": "user", "content": "عندي عيان"}, {"role": "assistant", "content": "تمام"}]
+    assert ask(client, history=history)["meta"]["cached"] is False
+
+
+def test_cache_key_includes_top_k_and_specialty(backend, client):
+    ask(client, top_k=5)
+    assert ask(client, top_k=3)["meta"]["cached"] is False
+
+
+def test_degraded_answers_are_not_cached(backend, client):
+    backend.grades = "not json"  # reranker fails -> fused-order fallback
+    ask(client)
+    assert ask(client)["meta"]["cached"] is False
+
+
+def test_router_fallback_answers_are_not_cached(backend, client):
+    backend.route = "not json"
+    ask(client)
+    assert ask(client)["meta"]["cached"] is False
+
+
+def test_errors_and_conversation_replies_are_not_cached(backend, client, monkeypatch):
+    def boom(params):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(api, "_rpc_hybrid_search", boom)
+    assert client.post("/ask", json={"query": "DKA"}).status_code == 503
+    assert len(api.ANSWER_CACHE) == 0
+    ask(client, query="تمام")
+    assert len(api.ANSWER_CACHE) == 0
+
+
+def test_intake_answers_are_not_cached(backend, client):
+    backend.route = decision(route_mode="intake_needed")
+    ask(client, query="عندي عيان تعبان")
+    assert len(api.ANSWER_CACHE) == 0
+
+
+def test_cache_ttl_expiry():
+    now = [1000.0]
+    cache = api.AnswerCache(10, ttl_s=60, clock=lambda: now[0])
+    cache.put("k", {"answer": "x"})
+    now[0] += 59
+    assert cache.get("k") == {"answer": "x"}
+    now[0] += 2
+    assert cache.get("k") is None and len(cache) == 0
+
+
+def test_cache_is_bounded_lru():
+    cache = api.AnswerCache(3, ttl_s=0)
+    for k in "abc":
+        cache.put(k, {"v": k})
+    cache.get("a")  # refresh "a"
+    cache.put("d", {"v": "d"})
+    assert len(cache) == 3 and cache.get("b") is None and cache.get("a") == {"v": "a"}
+
+
+def test_cache_returns_copies():
+    cache = api.AnswerCache(3, ttl_s=0)
+    cache.put("k", {"citations": ["x"]})
+    cache.get("k")["citations"].append("mutated")
+    assert cache.get("k") == {"citations": ["x"]}
+
+
+def test_cache_is_thread_safe():
+    import threading
+
+    cache = api.AnswerCache(50, ttl_s=0)
+
+    def worker(i):
+        for j in range(200):
+            cache.put(f"{i}-{j}", {"v": j})
+            cache.get(f"{i}-{j - 1}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(cache) == 50
+
+
+def test_cache_limits():
+    assert api.ANSWER_CACHE.max_entries <= 200
+    assert api.AnswerCache(0, ttl_s=0).get("x") is None  # 0 disables
+
+
+# ---------------------------------------------------------------------------
+# Follow-up suggestions (from the same answer call)
+# ---------------------------------------------------------------------------
+
+
+def test_suggestions_are_split_from_the_answer(backend, client):
+    backend.answer = (
+        "- ابدأ fluids [1]\n- insulin infusion [2]\n<<<SUGGESTIONS>>>\n"
+        "- إيه جرعة الـ insulin المناسبة؟ [2]\n- إمتى أبدأ أدي potassium؟"
+    )
+    data = ask(client)
+    assert data["suggestions"] == ["إيه جرعة الـ insulin المناسبة؟", "إمتى أبدأ أدي potassium؟"]
+    assert "SUGGESTIONS" not in data["answer"] and "إمتى أبدأ" not in data["answer"]
+    assert data["answer"] == "- ابدأ fluids [1]\n- insulin infusion [1]"  # excerpts 1 and 2 share page 412
+    assert backend.kinds() == ["analyze", "router", "rerank", "answer"]  # no extra LLM call
+
+
+def test_suggestion_marker_variants_and_cleanup(backend, client):
+    backend.answer = (
+        "- fluids [1]\nSUGGESTIONS:\n1. **إيه الجرعة؟**\n2) $\\ge$ إمتى أوقف الـ insulin؟\n"
+        "- إزاي أعالج DKA؟\n- ؟\n- إيه الجرعة؟"
+    )
+    data = ask(client, query="إزاي أعالج DKA؟")
+    # Markdown/LaTeX stripped, the echo of the question dropped, too-short and duplicate lines dropped.
+    assert data["suggestions"] == ["إيه الجرعة؟", ">= إمتى أوقف الـ insulin؟"]
+
+
+def test_no_marker_means_no_suggestions(backend, client):
+    assert ask(client)["suggestions"] == []
+
+
+def test_suggestions_never_on_closings_or_clarifications(backend, client):
+    for message in ("تمام", "خلاص شكراً", "حلاص شكرا", "?", "طب والعلاج؟"):
+        data = ask(client, query=message)
+        assert data["suggestions"] == [] and "suggestions" in data
+
+
+def test_suggestions_capped_at_three(backend, client):
+    backend.answer = "- x [1]\n<<<SUGGESTIONS>>>\n" + "\n".join(f"- سؤال رقم {i} عن الحالة؟" for i in range(6))
+    assert len(ask(client)["suggestions"]) == 3
+
+
+def test_answer_prompt_asks_for_two_suggestions(backend, client):
+    ask(client)
+    prompt = backend.prompt("answer")
+    assert "<<<SUGGESTIONS>>>" in prompt and "exactly 2 lines" in prompt
+
+
+def test_cached_response_keeps_suggestions(backend, client):
+    backend.answer = "- x [1]\n<<<SUGGESTIONS>>>\n- إيه الخطوة الجاية؟\n- إمتى أحول للـ ICU؟"
+    ask(client)
+    assert ask(client)["suggestions"] == ["إيه الخطوة الجاية؟", "إمتى أحول للـ ICU؟"]

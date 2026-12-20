@@ -265,6 +265,27 @@
     .act.primary { color: var(--danger); border-color: var(--danger); }
     .act.primary:hover { background: var(--danger-soft); }
 
+    .suggestions { display: flex; flex-wrap: wrap; gap: 6px; padding-inline: 2px; margin-top: 2px; }
+    .suggestion {
+      max-width: 100%;
+      padding: 6px 12px;
+      border-radius: 999px;
+      border: 1px solid var(--accent-line);
+      background: transparent;
+      color: var(--accent);
+      font-size: 13px;
+      line-height: 1.5;
+      text-align: start;
+      unicode-bidi: plaintext;
+      overflow-wrap: anywhere;
+      transition: background-color 0.2s var(--ease), color 0.2s var(--ease), transform 0.15s var(--ease);
+      animation: rise 0.32s var(--ease) both;
+    }
+    .suggestion:nth-child(2) { animation-delay: 0.06s; }
+    .suggestion:nth-child(3) { animation-delay: 0.12s; }
+    .suggestion:hover:not(:disabled) { background: var(--accent-soft); color: var(--ink); transform: translateY(-1px); }
+    .suggestion:disabled { opacity: 0.45; }
+
     /* ------------------------------------------------------------------ thinking */
     .thinking { display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 14px; }
     .ecg { width: 64px; height: 22px; flex: none; color: var(--accent); }
@@ -436,10 +457,22 @@
     const STATUS_STEPS = ["بفهم سؤالك...", "ببحث في Davidson's...", "بقارن المراجع...", "برتب الإجابة..."];
 
     const QUICK_PROMPTS = [
-      { topic: "Neurology", text: "إيه الـ red flags في الصداع اللي لازم أقلق منها؟" },
-      { topic: "Endocrinology", text: "عيان DKA جالي الطوارئ، أبدأ معاه إزاي؟" },
-      { topic: "Cardiology", text: "إزاي أتعامل مع acute chest pain في الطوارئ؟" },
-      { topic: "Respiratory", text: "إزاي أتعامل مع acute severe asthma في الـ ER؟" },
+      {
+        topic: "DKA",
+        text: "عيان سكر جالي الطوارئ بترجيع وألم في البطن، السكر 450 والكيتونز في البول عالية. أبدأ معاه إزاي؟",
+      },
+      {
+        topic: "Acute pulmonary oedema",
+        text: "عيان عنده 70 سنة جالي بضيق نفس شديد وبيكح رغاوي وردي، والضغط 180/100. أتعامل معاه إزاي؟",
+      },
+      {
+        topic: "Stroke",
+        text: "عيان عنده ضعف مفاجئ في نص جسمه الشمال وكلامه تقيل من ساعتين. أعمل إيه، وإمتى أفكر في thrombolysis؟",
+      },
+      {
+        topic: "Acute severe asthma",
+        text: "عيانة asthma مش قادرة تكمّل جملة، والنبض 125 والـ SpO2 91% ومش بتتحسن على الـ nebuliser. أعمل إيه؟",
+      },
     ];
 
     const MSG = {
@@ -725,7 +758,36 @@
       return btn;
     }
 
-    function showAnswer(node, answer, citations) {
+    function cleanSuggestions(raw) {
+      if (!Array.isArray(raw)) return [];
+      const seen = new Set();
+      const out = [];
+      for (const item of raw) {
+        if (typeof item !== "string") continue;
+        const text = cleanText(item).replace(/\s+/g, " ").trim();
+        if (!text || text.length > 120 || seen.has(text)) continue;
+        seen.add(text);
+        out.push(text);
+        if (out.length === 3) break;
+      }
+      return out;
+    }
+
+    function renderSuggestions(node, raw) {
+      const items = cleanSuggestions(raw);
+      if (!items.length) return;
+      const row = el("div", "suggestions", { role: "group", "aria-label": "أسئلة مقترحة" });
+      for (const text of items) {
+        const chip = el("button", "suggestion", { type: "button", dir: "auto" });
+        chip.textContent = text;
+        chip.disabled = busy;
+        chip.addEventListener("click", () => submit(text));
+        row.append(chip);
+      }
+      node.append(row);
+    }
+
+    function showAnswer(node, answer, citations, suggestions) {
       stopThinking(node);
       node.replaceChildren();
       const bubble = el("div", "bubble");
@@ -755,6 +817,7 @@
       });
       actions.append(copy);
       node.append(actions);
+      renderSuggestions(node, suggestions);
       scrollToBottom(false);
     }
 
@@ -792,6 +855,7 @@
       busy = state;
       sendBtn.classList.toggle("busy", state);
       sendBtn.setAttribute("aria-label", state ? "جاري الإرسال" : "إرسال");
+      messages.querySelectorAll(".suggestion").forEach((chip) => { chip.disabled = state; });
       updateComposer();
     }
 
@@ -817,7 +881,7 @@
           return;
         }
         const answer = typeof data.answer === "string" && data.answer.trim() ? data.answer.trim() : MSG.noAnswer;
-        showAnswer(pending, answer, data.citations);
+        showAnswer(pending, answer, data.citations, data.suggestions);
         remember("user", query);
         remember("assistant", answer);
       } catch (err) {
@@ -840,7 +904,7 @@
         return;
       }
       // A new question makes earlier "retry" buttons stale (history has moved on).
-      messages.querySelectorAll(".retry").forEach((b) => b.remove());
+      messages.querySelectorAll(".retry, .suggestions").forEach((b) => b.remove());
       addUser(query);
       input.value = "";
       autosize();
